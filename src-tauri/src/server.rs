@@ -10,6 +10,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     net::TcpListener as StdTcpListener,
@@ -23,7 +24,11 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 
 const EMBEDDED_HTML: &[u8] = include_bytes!("../../ui/wraeclast-terminal.html");
-const USER_AGENT: &str = "WraeclastTerminal-LocalCompanion/1.3 (native desktop app)";
+const OTA_OVERLAY_SNIPPET: &str = include_str!("ota_overlay.html");
+const EMBEDDED_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_OTA_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/mulpt/wraeclast-updates/main/version.json";
+const USER_AGENT: &str = "WraeclastTerminal-LocalCompanion/1.4 (native desktop + OTA)";
 
 const ALLOWED_NINJA_TYPES: &[&str] = &[
     "Currency",
@@ -83,15 +88,69 @@ struct DiagRecord {
     sample: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OtaConfig {
+    manifest_url: String,
+    #[serde(default)]
+    auth_token: String,
+}
+
+impl Default for OtaConfig {
+    fn default() -> Self {
+        Self {
+            manifest_url: DEFAULT_OTA_MANIFEST_URL.to_string(),
+            auth_token: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OtaMeta {
+    version: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    source_url: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct RemoteManifest {
+    version: String,
+    url: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Clone, Default)]
+struct OtaCheckSnapshot {
+    latest_version: String,
+    latest_url: String,
+    latest_sha256: String,
+    latest_notes: String,
+    last_checked_at: String,
+    last_error: String,
+}
+
 pub struct ServerState {
     client: reqwest::Client,
     cache_dir: PathBuf,
     icon_cache_dir: PathBuf,
+    ota_dir: PathBuf,
     port: u16,
     started_at: String,
     mem_cache: RwLock<HashMap<String, CacheEntry>>,
     diagnostics: RwLock<BTreeMap<String, DiagRecord>>,
     poe_sess: RwLock<String>, // RAM ONLY — never written to disk
+    ota_config: RwLock<OtaConfig>,
+    ota_check: RwLock<OtaCheckSnapshot>,
     t2_throttle: AsyncMutex<u128>,
     cache_hits: AtomicU64,
 }
@@ -101,6 +160,11 @@ impl ServerState {
         if let Ok(mut guard) = self.mem_cache.write() {
             guard.clear();
         }
+    }
+
+    pub fn rollback_ota_sync(&self) {
+        let _ = std::fs::remove_file(self.ota_dir.join("wraeclast-terminal.html"));
+        let _ = std::fs::remove_file(self.ota_dir.join("meta.json"));
     }
 }
 
@@ -132,6 +196,137 @@ fn text_sample(data: &[u8], max_len: usize) -> String {
     }
     let slice = &data[..data.len().min(max_len)];
     String::from_utf8_lossy(slice).into_owned()
+}
+
+fn parse_semver(v: &str) -> Vec<u64> {
+    let trimmed = v.trim().trim_start_matches(['v', 'V']);
+    trimmed
+        .split('.')
+        .map(|seg| {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect()
+}
+
+fn is_version_newer(candidate: &str, current: &str) -> bool {
+    let a = parse_semver(candidate);
+    let b = parse_semver(current);
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+fn is_version_gte(candidate: &str, baseline: &str) -> bool {
+    !is_version_newer(baseline, candidate)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn append_cache_buster(url: &str) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{}{}cb={}", url, sep, unix_secs())
+}
+
+fn read_ota_meta_sync(ota_dir: &Path) -> Option<OtaMeta> {
+    let html_fp = ota_dir.join("wraeclast-terminal.html");
+    let meta_fp = ota_dir.join("meta.json");
+    if !html_fp.exists() || !meta_fp.exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&meta_fp).ok()?;
+    let meta: OtaMeta = serde_json::from_str(&raw).ok()?;
+    // Only use OTA copy if its version is >= the embedded binary version
+    if is_version_gte(&meta.version, EMBEDDED_APP_VERSION) {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+fn load_ota_config_sync(ota_dir: &Path) -> OtaConfig {
+    let cfg_fp = ota_dir.join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_fp) {
+        if let Ok(cfg) = serde_json::from_str::<OtaConfig>(&raw) {
+            return cfg;
+        }
+    }
+    OtaConfig::default()
+}
+
+fn inject_ota_overlay(raw_html: &[u8]) -> Vec<u8> {
+    let html = String::from_utf8_lossy(raw_html);
+    let lower = html.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind("</body>") {
+        let mut out = String::with_capacity(html.len() + OTA_OVERLAY_SNIPPET.len() + 16);
+        out.push_str(&html[..pos]);
+        out.push('\n');
+        out.push_str(OTA_OVERLAY_SNIPPET);
+        out.push('\n');
+        out.push_str(&html[pos..]);
+        out.into_bytes()
+    } else {
+        let mut out = String::with_capacity(html.len() + OTA_OVERLAY_SNIPPET.len() + 16);
+        out.push_str(&html);
+        out.push('\n');
+        out.push_str(OTA_OVERLAY_SNIPPET);
+        out.into_bytes()
+    }
+}
+
+fn build_ota_status_json(state: &ServerState) -> Value {
+    let cfg = state
+        .ota_config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let check = state
+        .ota_check
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let ota_meta = read_ota_meta_sync(&state.ota_dir);
+
+    let (active_version, source, ota_updated_at, ota_notes) = match ota_meta {
+        Some(m) => (m.version, "ota", m.updated_at, m.notes),
+        None => (
+            EMBEDDED_APP_VERSION.to_string(),
+            "embedded",
+            String::new(),
+            String::new(),
+        ),
+    };
+
+    let update_available =
+        !check.latest_version.is_empty() && is_version_newer(&check.latest_version, &active_version);
+
+    json!({
+        "ok": true,
+        "appVersion": EMBEDDED_APP_VERSION,
+        "activeVersion": active_version,
+        "source": source,
+        "manifestUrl": cfg.manifest_url,
+        "hasAuthToken": !cfg.auth_token.is_empty(),
+        "otaUpdatedAt": ota_updated_at,
+        "otaNotes": ota_notes,
+        "updateAvailable": update_available,
+        "latestVersion": check.latest_version,
+        "latestNotes": check.latest_notes,
+        "latestUrl": check.latest_url,
+        "lastCheckedAt": check.last_checked_at,
+        "lastError": check.last_error,
+    })
 }
 
 fn build_response(
@@ -239,7 +434,6 @@ async fn invoke_upstream(
 ) -> CacheEntry {
     let now = unix_secs();
 
-    // 1. Fresh in-memory cache
     if use_cache && method == "GET" {
         let cached = state
             .mem_cache
@@ -268,7 +462,6 @@ async fn invoke_upstream(
         }
     }
 
-    // 2. Fresh disk cache (trade2/data/stats, trade2/data/items)
     if let (Some(fp), true) = (disk_cache_file, method == "GET" && disk_ttl_seconds > 0) {
         if let Ok(meta) = tokio::fs::metadata(fp).await {
             if let Ok(mtime) = meta.modified() {
@@ -312,7 +505,6 @@ async fn invoke_upstream(
         }
     }
 
-    // 3. Live upstream request
     let old_entry = state
         .mem_cache
         .read()
@@ -488,6 +680,288 @@ async fn enforce_trade2_throttle(state: &ServerState) {
 }
 
 // ------------------------------------------------------------------
+// OTA Update endpoints (/api/ota/*)
+// ------------------------------------------------------------------
+async fn fetch_remote_manifest(
+    state: &ServerState,
+    cfg: &OtaConfig,
+) -> Result<RemoteManifest, String> {
+    if !cfg.manifest_url.starts_with("https://") {
+        return Err("Manifest URL must start with https://".to_string());
+    }
+    let fetch_url = append_cache_buster(&cfg.manifest_url);
+    let mut req = state
+        .client
+        .get(&fetch_url)
+        .timeout(Duration::from_secs(12))
+        .header("User-Agent", USER_AGENT)
+        .header("Cache-Control", "no-cache")
+        .header("Accept", "application/json, text/plain, */*");
+    if !cfg.auth_token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", cfg.auth_token));
+    }
+
+    let resp = req.send().await.map_err(|e| format!("Network error: {}", e))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("Manifest returned HTTP {} (check URL or repo visibility)", status));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Read error: {}", e))?;
+    let manifest: RemoteManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid version.json: {}", e))?;
+
+    if manifest.version.trim().is_empty() {
+        return Err("Manifest is missing 'version'".to_string());
+    }
+    if !manifest.url.trim().starts_with("https://") {
+        return Err("Manifest 'url' must start with https://".to_string());
+    }
+    Ok(manifest)
+}
+
+async fn api_ota_status(State(state): State<Arc<ServerState>>) -> Response {
+    json_response(200, build_ota_status_json(&state))
+}
+
+async fn api_ota_check(State(state): State<Arc<ServerState>>) -> Response {
+    let cfg = state
+        .ota_config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let now_iso = utc_now_iso();
+    match fetch_remote_manifest(&state, &cfg).await {
+        Ok(manifest) => {
+            if let Ok(mut g) = state.ota_check.write() {
+                g.latest_version = manifest.version.trim().to_string();
+                g.latest_url = manifest.url.trim().to_string();
+                g.latest_sha256 = manifest.sha256.trim().to_ascii_lowercase();
+                g.latest_notes = manifest.notes.trim().to_string();
+                g.last_checked_at = now_iso;
+                g.last_error.clear();
+            }
+            record_diag(
+                &state,
+                "ota:manifest",
+                &cfg.manifest_url,
+                200,
+                true,
+                0,
+                false,
+                "OTA manifest checked",
+                "",
+                "",
+                String::new(),
+            );
+        }
+        Err(err) => {
+            if let Ok(mut g) = state.ota_check.write() {
+                g.last_checked_at = now_iso;
+                g.last_error = err.clone();
+            }
+            record_diag(
+                &state,
+                "ota:manifest",
+                &cfg.manifest_url,
+                502,
+                false,
+                0,
+                false,
+                &err,
+                "",
+                "",
+                String::new(),
+            );
+        }
+    }
+
+    json_response(200, build_ota_status_json(&state))
+}
+
+async fn api_ota_apply(State(state): State<Arc<ServerState>>) -> Response {
+    let cfg = state
+        .ota_config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let manifest = match fetch_remote_manifest(&state, &cfg).await {
+        Ok(m) => m,
+        Err(e) => return json_response(502, json!({ "ok": false, "error": e })),
+    };
+
+    let dl_url = append_cache_buster(manifest.url.trim());
+    let mut req = state
+        .client
+        .get(&dl_url)
+        .timeout(Duration::from_secs(25))
+        .header("User-Agent", USER_AGENT)
+        .header("Cache-Control", "no-cache");
+    if !cfg.auth_token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", cfg.auth_token));
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return json_response(
+                502,
+                json!({ "ok": false, "error": format!("Download failed: {}", e) }),
+            )
+        }
+    };
+    if resp.status().as_u16() != 200 {
+        return json_response(
+            502,
+            json!({ "ok": false, "error": format!("HTML download returned HTTP {}", resp.status().as_u16()) }),
+        );
+    }
+
+    let html_bytes = match resp.bytes().await {
+        Ok(b) => b.to_vec(),
+        Err(e) => {
+            return json_response(
+                502,
+                json!({ "ok": false, "error": format!("Read failed: {}", e) }),
+            )
+        }
+    };
+
+    // Sanity validation: size bounds + HTML signature
+    if html_bytes.len() < 1024 || html_bytes.len() > 15 * 1024 * 1024 {
+        return json_response(
+            400,
+            json!({ "ok": false, "error": "Downloaded file size looks invalid (must be 1 KB – 15 MB)" }),
+        );
+    }
+    let head_lower = text_sample(&html_bytes, 1024).to_ascii_lowercase();
+    if !head_lower.contains("<!doctype html") && !head_lower.contains("<html") {
+        return json_response(
+            400,
+            json!({ "ok": false, "error": "Downloaded file does not look like valid HTML" }),
+        );
+    }
+
+    let actual_sha = sha256_hex(&html_bytes);
+    let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
+    if !expected_sha.is_empty() && expected_sha != actual_sha {
+        return json_response(
+            400,
+            json!({
+                "ok": false,
+                "error": format!("SHA-256 mismatch (expected {}, got {})", &expected_sha[..expected_sha.len().min(12)], &actual_sha[..12])
+            }),
+        );
+    }
+
+    if let Err(e) = tokio::fs::create_dir_all(&state.ota_dir).await {
+        return json_response(
+            500,
+            json!({ "ok": false, "error": format!("Cannot create OTA dir: {}", e) }),
+        );
+    }
+
+    let html_dest = state.ota_dir.join("wraeclast-terminal.html");
+    let html_tmp = state.ota_dir.join("wraeclast-terminal.html.tmp");
+    if let Err(e) = tokio::fs::write(&html_tmp, &html_bytes).await {
+        return json_response(
+            500,
+            json!({ "ok": false, "error": format!("Write failed: {}", e) }),
+        );
+    }
+    if tokio::fs::rename(&html_tmp, &html_dest).await.is_err() {
+        if let Err(e) = tokio::fs::write(&html_dest, &html_bytes).await {
+            return json_response(
+                500,
+                json!({ "ok": false, "error": format!("Commit failed: {}", e) }),
+            );
+        }
+        let _ = tokio::fs::remove_file(&html_tmp).await;
+    }
+
+    let meta = OtaMeta {
+        version: manifest.version.trim().to_string(),
+        sha256: actual_sha,
+        notes: manifest.notes.trim().to_string(),
+        updated_at: utc_now_iso(),
+        source_url: manifest.url.trim().to_string(),
+    };
+    if let Ok(meta_json) = serde_json::to_vec_pretty(&meta) {
+        let _ = tokio::fs::write(state.ota_dir.join("meta.json"), meta_json).await;
+    }
+
+    if let Ok(mut g) = state.ota_check.write() {
+        g.latest_version = meta.version.clone();
+        g.latest_notes = meta.notes.clone();
+        g.last_checked_at = utc_now_iso();
+        g.last_error.clear();
+    }
+
+    json_response(
+        200,
+        json!({
+            "ok": true,
+            "installedVersion": meta.version,
+            "bytes": html_bytes.len(),
+            "reload": true,
+        }),
+    )
+}
+
+async fn api_ota_rollback(State(state): State<Arc<ServerState>>) -> Response {
+    state.rollback_ota_sync();
+    json_response(200, build_ota_status_json(&state))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OtaConfigUpdate {
+    manifest_url: Option<String>,
+    auth_token: Option<String>,
+}
+
+async fn api_ota_config(State(state): State<Arc<ServerState>>, body: String) -> Response {
+    let parsed: OtaConfigUpdate = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return json_response(400, json!({ "ok": false, "error": format!("Invalid JSON: {}", e) })),
+    };
+
+    let mut next = state
+        .ota_config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    if let Some(u) = parsed.manifest_url {
+        let trimmed = u.trim().to_string();
+        if !trimmed.is_empty() && !trimmed.starts_with("https://") {
+            return json_response(
+                400,
+                json!({ "ok": false, "error": "Manifest URL must start with https://" }),
+            );
+        }
+        next.manifest_url = trimmed;
+    }
+    if let Some(tok) = parsed.auth_token {
+        next.auth_token = tok.trim().to_string();
+    }
+
+    if let Ok(mut g) = state.ota_config.write() {
+        *g = next.clone();
+    }
+    let _ = tokio::fs::create_dir_all(&state.ota_dir).await;
+    if let Ok(bytes) = serde_json::to_vec_pretty(&next) {
+        let _ = tokio::fs::write(state.ota_dir.join("config.json"), bytes).await;
+    }
+
+    json_response(200, build_ota_status_json(&state))
+}
+
+// ------------------------------------------------------------------
 // Item artwork lookup & 30-day disk cache (/api/item-icon)
 // ------------------------------------------------------------------
 fn detect_image_ext(data: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -556,7 +1030,6 @@ async fn fetch_item_icon_cached(state: &ServerState, raw_name: &str) -> Response
 
     let _ = tokio::fs::create_dir_all(&state.icon_cache_dir).await;
 
-    // 1. Disk cache check (30-day TTL for hits, 10-min TTL for misses)
     let ext_mimes = [
         (".png", "image/png"),
         (".webp", "image/webp"),
@@ -594,11 +1067,9 @@ async fn fetch_item_icon_cached(state: &ServerState, raw_name: &str) -> Response
         }
     }
 
-    // 2. Resolve image URL from poe2wiki.net MediaWiki API -> poe2db.tw fallback
     let wiki_name = clean_name.replace(' ', "_");
     let mut candidate_urls: Vec<String> = Vec::new();
 
-    // Strategy A: Direct File:_inventory_icon.png / File:.png
     let titles_a = format!("File:{}_inventory_icon.png|File:{}.png", wiki_name, wiki_name);
     let api_a = format!(
         "https://www.poe2wiki.net/w/api.php?action=query&format=json&redirects=1&prop=imageinfo&iiprop=url&titles={}",
@@ -618,7 +1089,6 @@ async fn fetch_item_icon_cached(state: &ServerState, raw_name: &str) -> Response
         }
     }
 
-    // Strategy B: Page images lookup on poe2wiki.net
     if candidate_urls.is_empty() {
         let api_b = format!(
             "https://www.poe2wiki.net/w/api.php?action=query&format=json&redirects=1&prop=pageimages|images&pithumbsize=180&titles={}",
@@ -662,7 +1132,6 @@ async fn fetch_item_icon_cached(state: &ServerState, raw_name: &str) -> Response
         }
     }
 
-    // Strategy C: Direct Special:FilePath redirect
     candidate_urls.push(format!(
         "https://www.poe2wiki.net/wiki/Special:FilePath/{}",
         urlencoding::encode(&format!("{}_inventory_icon.png", wiki_name))
@@ -699,7 +1168,6 @@ async fn fetch_item_icon_cached(state: &ServerState, raw_name: &str) -> Response
         }
     }
 
-    // Strategy D: poe2db.tw fallback scrape
     let db_url = format!("https://poe2db.tw/us/{}", urlencoding::encode(&wiki_name));
     if let Some(html_raw) = fetch_binary_url(&state.client, &db_url, 9).await {
         let html_txt = String::from_utf8_lossy(&html_raw);
@@ -742,15 +1210,22 @@ async fn fetch_item_icon_cached(state: &ServerState, raw_name: &str) -> Response
 }
 
 // ------------------------------------------------------------------
-// Route handlers
+// Standard route handlers
 // ------------------------------------------------------------------
-async fn serve_html() -> Response {
-    build_response(
-        200,
-        EMBEDDED_HTML.to_vec(),
-        "text/html; charset=utf-8",
-        &[],
-    )
+async fn serve_html(State(state): State<Arc<ServerState>>) -> Response {
+    let raw_bytes = if read_ota_meta_sync(&state.ota_dir).is_some() {
+        let ota_fp = state.ota_dir.join("wraeclast-terminal.html");
+        tokio::fs::read(&ota_fp)
+            .await
+            .ok()
+            .filter(|b| b.len() >= 1024)
+            .unwrap_or_else(|| EMBEDDED_HTML.to_vec())
+    } else {
+        EMBEDDED_HTML.to_vec()
+    };
+
+    let injected = inject_ota_overlay(&raw_bytes);
+    build_response(200, injected, "text/html; charset=utf-8", &[])
 }
 
 async fn serve_favicon() -> Response {
@@ -764,12 +1239,16 @@ async fn api_health(State(state): State<Arc<ServerState>>) -> Response {
         .read()
         .map(|s| !s.is_empty())
         .unwrap_or(false);
+    let active_ver = read_ota_meta_sync(&state.ota_dir)
+        .map(|m| m.version)
+        .unwrap_or_else(|| EMBEDDED_APP_VERSION.to_string());
     json_response(
         200,
         json!({
             "ok": true,
             "server": "Wraeclast Terminal Native Companion",
-            "version": "1.3.0-tauri",
+            "version": "1.4.0-tauri-ota",
+            "uiVersion": active_ver,
             "platform": platform_label(),
             "port": state.port,
             "lanMode": false,
@@ -1214,9 +1693,7 @@ async fn api_trade2_fetch(
     )
 }
 
-pub fn start_embedded_server(cache_dir: PathBuf) -> (u16, Arc<ServerState>) {
-    // Bind synchronously first on 127.0.0.1:47821..47830 (or random free port fallback)
-    // so localStorage origin stays stable and the port is ready before WebView loads.
+pub fn start_embedded_server(cache_dir: PathBuf, data_dir: PathBuf) -> (u16, Arc<ServerState>) {
     let mut bound: Option<(u16, StdTcpListener)> = None;
     for port in 47821..=47830u16 {
         if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", port)) {
@@ -1242,15 +1719,22 @@ pub fn start_embedded_server(cache_dir: PathBuf) -> (u16, Arc<ServerState>) {
         .expect("failed to build reqwest client");
 
     let icon_cache_dir = cache_dir.join("icons");
+    let ota_dir = data_dir.join("ota");
+    let _ = std::fs::create_dir_all(&ota_dir);
+    let initial_ota_cfg = load_ota_config_sync(&ota_dir);
+
     let state = Arc::new(ServerState {
         client,
         cache_dir,
         icon_cache_dir,
+        ota_dir,
         port,
         started_at: utc_now_iso(),
         mem_cache: RwLock::new(HashMap::new()),
         diagnostics: RwLock::new(BTreeMap::new()),
         poe_sess: RwLock::new(String::new()),
+        ota_config: RwLock::new(initial_ota_cfg),
+        ota_check: RwLock::new(OtaCheckSnapshot::default()),
         t2_throttle: AsyncMutex::new(0),
         cache_hits: AtomicU64::new(0),
     });
@@ -1267,6 +1751,13 @@ pub fn start_embedded_server(cache_dir: PathBuf) -> (u16, Arc<ServerState>) {
             .route("/api/session", post(api_session))
             .route("/api/clipboard", get(api_clipboard))
             .route("/api/open-url", post(api_open_url))
+            // Instant OTA UI Updater routes
+            .route("/api/ota/status", get(api_ota_status))
+            .route("/api/ota/check", post(api_ota_check))
+            .route("/api/ota/apply", post(api_ota_apply))
+            .route("/api/ota/rollback", post(api_ota_rollback))
+            .route("/api/ota/config", post(api_ota_config))
+            // PoE 2 Market & Trade2 proxy routes
             .route("/api/ninja/leagues", get(api_ninja_leagues))
             .route("/api/ninja/exchange", get(api_ninja_exchange))
             .route("/api/ninja/items", get(api_ninja_items))
