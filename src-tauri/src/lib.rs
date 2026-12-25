@@ -27,7 +27,13 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("wraeclast-terminal-cache"));
             let _ = std::fs::create_dir_all(&cache_dir);
 
-            let (port, server_state) = server::start_embedded_server(cache_dir);
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| cache_dir.clone());
+            let _ = std::fs::create_dir_all(&data_dir);
+
+            let (port, server_state) = server::start_embedded_server(cache_dir, data_dir);
             let url = tauri::Url::parse(&format!("http://127.0.0.1:{}/", port))
                 .expect("valid localhost URL");
 
@@ -38,20 +44,34 @@ pub fn run() {
                 .resizable(true)
                 .build()?;
 
-            // System tray menu with Always-on-Top toggle & cache controls
+            // System tray menu with Always-on-Top, OTA Check, Rollback & Cache controls
             let show_item =
                 MenuItemBuilder::with_id("show", "Show / Focus Window").build(app)?;
             let aot_item = CheckMenuItemBuilder::with_id("always_on_top", "Always on Top")
                 .checked(false)
                 .build(app)?;
+            let check_update_item =
+                MenuItemBuilder::with_id("check_updates", "Check for UI Updates...").build(app)?;
+            let rollback_item =
+                MenuItemBuilder::with_id("rollback_ui", "Rollback UI to Built-in").build(app)?;
             let clear_item =
                 MenuItemBuilder::with_id("clear_cache", "Clear API Cache").build(app)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item =
                 MenuItemBuilder::with_id("quit", "Quit Wraeclast Terminal").build(app)?;
 
-            let tray_menu =
-                Menu::with_items(app, &[&show_item, &aot_item, &clear_item, &sep, &quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &aot_item,
+                    &check_update_item,
+                    &rollback_item,
+                    &clear_item,
+                    &sep,
+                    &quit_item,
+                ],
+            )?;
 
             let aot_flag = Arc::new(AtomicBool::new(false));
             let aot_flag_menu = aot_flag.clone();
@@ -70,6 +90,19 @@ pub fn run() {
                         let _ = aot_item_menu.set_checked(next);
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.set_always_on_top(next);
+                        }
+                    }
+                    "check_updates" => {
+                        show_and_focus(app);
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.eval("window.__wtOtaCheck && window.__wtOtaCheck(true);");
+                        }
+                    }
+                    "rollback_ui" => {
+                        state_menu.rollback_ota_sync();
+                        show_and_focus(app);
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.eval("window.location.reload();");
                         }
                     }
                     "clear_cache" => {
