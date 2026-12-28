@@ -1,0 +1,12 @@
+{
+  "name": "wraeclast-terminal-desktop",
+  "version": "7.5.0",
+  "private": true,
+  "description": "Wraeclast Terminal \u2014 PoE 2 Market, Pricer & Crafter Native Desktop App (Tauri 2)",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

@@ -1,0 +1,480 @@
+<!-- Wraeclast Terminal Instant OTA Updater Overlay (auto-injected by Tauri backend) -->
+<style id="wt-ota-style">
+  #wt-ota-banner {
+    position: fixed;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-140%);
+    z-index: 99999;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    max-width: min(680px, calc(100vw - 24px));
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: rgba(11, 18, 32, 0.96);
+    border: 1px solid rgba(34, 211, 238, 0.55);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(226, 184, 87, 0.15) inset;
+    color: #e2e8f0;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+    backdrop-filter: blur(10px);
+    transition: transform 0.24s ease, opacity 0.24s ease;
+    opacity: 0;
+    pointer-events: none;
+  }
+  #wt-ota-banner.wt-ota-visible {
+    transform: translateX(-50%) translateY(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .wt-ota-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #22d3ee;
+    box-shadow: 0 0 10px #22d3ee;
+    flex-shrink: 0;
+  }
+  .wt-ota-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .wt-ota-title {
+    font-weight: 600;
+    color: #f8fafc;
+    white-space: nowrap;
+  }
+  .wt-ota-title span {
+    color: #e2b857;
+  }
+  .wt-ota-notes {
+    color: #94a3b8;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 340px;
+  }
+  .wt-ota-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .wt-ota-btn {
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: rgba(30, 41, 59, 0.9);
+    color: #e2e8f0;
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  }
+  .wt-ota-btn:hover {
+    background: rgba(51, 65, 85, 0.95);
+    border-color: rgba(148, 163, 184, 0.55);
+  }
+  .wt-ota-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+  .wt-ota-btn-primary {
+    background: linear-gradient(135deg, #0891b2, #0e7490);
+    border-color: #22d3ee;
+    color: #ffffff;
+  }
+  .wt-ota-btn-primary:hover {
+    background: linear-gradient(135deg, #06b6d4, #0891b2);
+  }
+  .wt-ota-btn-danger {
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fca5a5;
+  }
+  #wt-ota-pill {
+    position: fixed;
+    right: 12px;
+    bottom: 10px;
+    z-index: 99990;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(11, 18, 32, 0.82);
+    border: 1px solid rgba(51, 65, 85, 0.9);
+    color: #94a3b8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+    backdrop-filter: blur(6px);
+  }
+  #wt-ota-pill:hover,
+  #wt-ota-pill.wt-ota-has-update {
+    opacity: 1;
+    color: #e2e8f0;
+    border-color: rgba(34, 211, 238, 0.65);
+  }
+  #wt-ota-pill .wt-ota-pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #10b981;
+  }
+  #wt-ota-pill.wt-ota-has-update .wt-ota-pill-dot {
+    background: #e2b857;
+    box-shadow: 0 0 8px #e2b857;
+  }
+  #wt-ota-modal-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 99998;
+    background: rgba(2, 6, 23, 0.72);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    backdrop-filter: blur(4px);
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  #wt-ota-modal-bg.wt-ota-open {
+    display: flex;
+  }
+  #wt-ota-modal {
+    width: 100%;
+    max-width: 500px;
+    background: #0b1220;
+    border: 1px solid rgba(34, 211, 238, 0.45);
+    border-radius: 14px;
+    padding: 18px 20px;
+    color: #e2e8f0;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+  }
+  #wt-ota-modal h3 {
+    margin: 0 0 10px;
+    font-size: 15px;
+    color: #22d3ee;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .wt-ota-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(30, 41, 59, 0.85);
+    font-size: 12.5px;
+  }
+  .wt-ota-row span:first-child { color: #94a3b8; }
+  .wt-ota-row span:last-child { color: #f1f5f9; font-family: ui-monospace, monospace; }
+  .wt-ota-field {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .wt-ota-field label {
+    font-size: 11.5px;
+    color: #94a3b8;
+    font-weight: 600;
+  }
+  .wt-ota-field input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid #334155;
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .wt-ota-field input:focus {
+    outline: none;
+    border-color: #22d3ee;
+  }
+  #wt-ota-status-msg {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid #1e293b;
+    font-size: 12px;
+    color: #cbd5e1;
+    min-height: 18px;
+  }
+  .wt-ota-modal-footer {
+    margin-top: 14px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-end;
+  }
+</style>
+
+<div id="wt-ota-banner" role="status" aria-live="polite">
+  <span class="wt-ota-dot"></span>
+  <div class="wt-ota-copy">
+    <div class="wt-ota-title">Update available: <span id="wt-ota-banner-ver">v—</span></div>
+    <div class="wt-ota-notes" id="wt-ota-banner-notes">Click Update Now to apply instantly.</div>
+  </div>
+  <div class="wt-ota-actions">
+    <button class="wt-ota-btn wt-ota-btn-primary" id="wt-ota-banner-apply">Update Now</button>
+    <button class="wt-ota-btn" id="wt-ota-banner-later">Later</button>
+  </div>
+</div>
+
+<button id="wt-ota-pill" title="Wraeclast Terminal OTA Updater — click to check or configure updates">
+  <span class="wt-ota-pill-dot"></span>
+  <span id="wt-ota-pill-text">v7.5.0</span>
+</button>
+
+<div id="wt-ota-modal-bg">
+  <div id="wt-ota-modal">
+    <h3>
+      <span>Wraeclast Instant Updater (OTA)</span>
+      <button class="wt-ota-btn" id="wt-ota-close" style="padding:3px 8px;">✕</button>
+    </h3>
+    <div class="wt-ota-row"><span>Active UI Version</span><span id="wt-ota-m-active">—</span></div>
+    <div class="wt-ota-row"><span>UI Source</span><span id="wt-ota-m-source">—</span></div>
+    <div class="wt-ota-row"><span>Latest Online</span><span id="wt-ota-m-latest">—</span></div>
+    <div class="wt-ota-row"><span>Native App Shell</span><span id="wt-ota-m-app">—</span></div>
+
+    <div class="wt-ota-field">
+      <label for="wt-ota-url-input">Update Manifest URL (version.json)</label>
+      <input id="wt-ota-url-input" type="url" placeholder="https://raw.githubusercontent.com/username/repo/main/version.json" />
+    </div>
+    <div class="wt-ota-field">
+      <label for="wt-ota-token-input">Optional GitHub Token (only needed for private update repos; leave blank for public)</label>
+      <input id="wt-ota-token-input" type="password" placeholder="Leave blank for public repo (or paste new token to update)" />
+    </div>
+
+    <div id="wt-ota-status-msg">Ready.</div>
+
+    <div class="wt-ota-modal-footer">
+      <button class="wt-ota-btn wt-ota-btn-danger" id="wt-ota-rollback-btn" style="display:none;margin-right:auto;">Rollback Built-in</button>
+      <button class="wt-ota-btn" id="wt-ota-save-btn">Save URL</button>
+      <button class="wt-ota-btn" id="wt-ota-check-btn">Check Now</button>
+      <button class="wt-ota-btn wt-ota-btn-primary" id="wt-ota-modal-apply" style="display:none;">Update Now</button>
+    </div>
+  </div>
+</div>
+
+<script id="wt-ota-updater">
+(() => {
+  const banner = document.getElementById("wt-ota-banner");
+  const bannerVer = document.getElementById("wt-ota-banner-ver");
+  const bannerNotes = document.getElementById("wt-ota-banner-notes");
+  const bannerApply = document.getElementById("wt-ota-banner-apply");
+  const bannerLater = document.getElementById("wt-ota-banner-later");
+  const pill = document.getElementById("wt-ota-pill");
+  const pillText = document.getElementById("wt-ota-pill-text");
+  const modalBg = document.getElementById("wt-ota-modal-bg");
+  const closeBtn = document.getElementById("wt-ota-close");
+  const mActive = document.getElementById("wt-ota-m-active");
+  const mSource = document.getElementById("wt-ota-m-source");
+  const mLatest = document.getElementById("wt-ota-m-latest");
+  const mApp = document.getElementById("wt-ota-m-app");
+  const urlInput = document.getElementById("wt-ota-url-input");
+  const tokenInput = document.getElementById("wt-ota-token-input");
+  const statusMsg = document.getElementById("wt-ota-status-msg");
+  const saveBtn = document.getElementById("wt-ota-save-btn");
+  const checkBtn = document.getElementById("wt-ota-check-btn");
+  const modalApply = document.getElementById("wt-ota-modal-apply");
+  const rollbackBtn = document.getElementById("wt-ota-rollback-btn");
+
+  let dismissedVersion = "";
+  let busy = false;
+
+  function renderState(s, msgOverride) {
+    if (!s) return;
+    const verLabel = s.activeVersion ? "v" + String(s.activeVersion).replace(/^v/i, "") : "v7.5.0";
+    pillText.textContent = s.updateAvailable
+      ? verLabel + " → v" + String(s.latestVersion).replace(/^v/i, "")
+      : verLabel;
+    pill.classList.toggle("wt-ota-has-update", !!s.updateAvailable);
+
+    mActive.textContent = verLabel;
+    mSource.textContent = s.source === "ota" ? "OTA (local disk)" : "Built-in bundle";
+    mLatest.textContent = s.latestVersion
+      ? "v" + String(s.latestVersion).replace(/^v/i, "")
+      : (s.lastError ? "Check failed" : "Not checked yet");
+    mApp.textContent = "v" + String(s.appVersion || "7.5.0");
+
+    if (document.activeElement !== urlInput && s.manifestUrl) {
+      urlInput.value = s.manifestUrl;
+    }
+    tokenInput.placeholder = s.hasAuthToken
+      ? "Token saved (leave blank to keep, or enter CLEAR to remove)"
+      : "Leave blank for public repo (only needed for private repo)";
+
+    rollbackBtn.style.display = s.source === "ota" ? "inline-flex" : "none";
+    modalApply.style.display = s.updateAvailable ? "inline-flex" : "none";
+
+    if (s.updateAvailable && s.latestVersion) {
+      bannerVer.textContent = "v" + String(s.latestVersion).replace(/^v/i, "");
+      bannerNotes.textContent = s.latestNotes || "New Wraeclast Terminal UI ready to install.";
+      if (dismissedVersion !== s.latestVersion) {
+        banner.classList.add("wt-ota-visible");
+      }
+    } else {
+      banner.classList.remove("wt-ota-visible");
+    }
+
+    if (msgOverride) {
+      statusMsg.textContent = msgOverride;
+    } else if (s.lastError) {
+      statusMsg.textContent = "Note: " + s.lastError;
+    } else if (s.updateAvailable) {
+      statusMsg.textContent = "Update v" + s.latestVersion + " ready: " + (s.latestNotes || "Click Update Now to apply.");
+    } else if (s.lastCheckedAt) {
+      statusMsg.textContent = "Up to date (checked " + new Date(s.lastCheckedAt).toLocaleTimeString() + ").";
+    }
+  }
+
+  async function loadStatus() {
+    try {
+      const r = await fetch("/api/ota/status");
+      if (r.ok) renderState(await r.json());
+    } catch (_) {}
+  }
+
+  async function checkUpdates(manual) {
+    if (busy) return;
+    busy = true;
+    checkBtn.disabled = true;
+    if (manual) {
+      dismissedVersion = "";
+      statusMsg.textContent = "Checking online manifest...";
+    }
+    try {
+      const r = await fetch("/api/ota/check", { method: "POST" });
+      const data = await r.json();
+      renderState(data);
+      if (manual && !data.updateAvailable) {
+        modalBg.classList.add("wt-ota-open");
+      }
+    } catch (e) {
+      if (manual) {
+        modalBg.classList.add("wt-ota-open");
+        statusMsg.textContent = "Update check failed: " + String(e);
+      }
+    } finally {
+      busy = false;
+      checkBtn.disabled = false;
+    }
+  }
+
+  async function applyUpdate() {
+    if (busy) return;
+    busy = true;
+    bannerApply.disabled = true;
+    modalApply.disabled = true;
+    bannerApply.textContent = "Updating...";
+    modalApply.textContent = "Updating...";
+    statusMsg.textContent = "Downloading and verifying new UI...";
+    try {
+      const r = await fetch("/api/ota/apply", { method: "POST" });
+      const data = await r.json();
+      if (r.ok && data.ok) {
+        bannerApply.textContent = "Reloading...";
+        modalApply.textContent = "Reloading...";
+        statusMsg.textContent = "Updated to v" + data.installedVersion + "! Reloading...";
+        setTimeout(() => window.location.reload(), 350);
+        return;
+      }
+      const err = (data && data.error) ? data.error : ("HTTP " + r.status);
+      statusMsg.textContent = "Update failed: " + err;
+      modalBg.classList.add("wt-ota-open");
+    } catch (e) {
+      statusMsg.textContent = "Update error: " + String(e);
+      modalBg.classList.add("wt-ota-open");
+    } finally {
+      busy = false;
+      bannerApply.disabled = false;
+      modalApply.disabled = false;
+      bannerApply.textContent = "Update Now";
+      modalApply.textContent = "Update Now";
+    }
+  }
+
+  async function saveConfig() {
+    const manifestUrl = urlInput.value.trim();
+    const rawTok = tokenInput.value.trim();
+    const payload = { manifestUrl };
+    if (rawTok === "CLEAR") {
+      payload.authToken = "";
+    } else if (rawTok.length > 0) {
+      payload.authToken = rawTok;
+    }
+    saveBtn.disabled = true;
+    statusMsg.textContent = "Saving update feed settings...";
+    try {
+      const r = await fetch("/api/ota/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) {
+        statusMsg.textContent = "Invalid config: " + (data.error || ("HTTP " + r.status));
+        return;
+      }
+      tokenInput.value = "";
+      renderState(data, "Saved! Checking for updates...");
+      await checkUpdates(true);
+    } catch (e) {
+      statusMsg.textContent = "Save failed: " + String(e);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function rollbackUi() {
+    if (busy) return;
+    busy = true;
+    rollbackBtn.disabled = true;
+    statusMsg.textContent = "Rolling back to built-in HTML...";
+    try {
+      const r = await fetch("/api/ota/rollback", { method: "POST" });
+      if (r.ok) {
+        window.location.reload();
+        return;
+      }
+    } catch (_) {}
+    busy = false;
+    rollbackBtn.disabled = false;
+  }
+
+  pill.addEventListener("click", () => {
+    modalBg.classList.add("wt-ota-open");
+    loadStatus();
+  });
+  closeBtn.addEventListener("click", () => modalBg.classList.remove("wt-ota-open"));
+  modalBg.addEventListener("click", (e) => {
+    if (e.target === modalBg) modalBg.classList.remove("wt-ota-open");
+  });
+  bannerLater.addEventListener("click", () => {
+    dismissedVersion = bannerVer.textContent.replace(/^v/i, "");
+    banner.classList.remove("wt-ota-visible");
+  });
+  bannerApply.addEventListener("click", applyUpdate);
+  modalApply.addEventListener("click", applyUpdate);
+  checkBtn.addEventListener("click", () => checkUpdates(true));
+  saveBtn.addEventListener("click", saveConfig);
+  rollbackBtn.addEventListener("click", rollbackUi);
+
+  window.__wtOtaCheck = checkUpdates;
+
+  loadStatus();
+  setTimeout(() => checkUpdates(false), 2500);
+  setInterval(() => checkUpdates(false), 30 * 60 * 1000);
+})();
+</script>
