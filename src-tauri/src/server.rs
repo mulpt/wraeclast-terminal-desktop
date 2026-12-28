@@ -1366,7 +1366,7 @@ async fn api_open_url(body: String) -> Response {
         .unwrap_or_default();
 
     let allowed = Regex::new(
-        r"^https://(www\.)?(pathofexile\.com/trade2|poe\.ninja/poe2|poe2scout\.com)/",
+        r"^https://(www\.)?(pathofexile\.com/(trade2|forum|shop)|poe\.ninja/poe2|poe2scout\.com|mobalytics\.gg/poe-2)/",
     )
     .map(|re| re.is_match(&u))
     .unwrap_or(false);
