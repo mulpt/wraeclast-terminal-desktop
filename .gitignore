@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+out/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Environment & Logs
+.env
+.env.local
+*.log
+npm-debug.log*
+
+# Editors
+.vscode/
+.idea/
