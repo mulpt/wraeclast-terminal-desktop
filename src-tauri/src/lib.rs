@@ -148,10 +148,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Minimize to system tray on close so live caches stay warm
+            // Open the in-app Quit / Minimize confirmation modal when clicking window close
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if let Some(wv) = window.app_handle().get_webview_window("main") {
+                    let _ = wv.eval("window.__wtOpenQuitModal && window.__wtOpenQuitModal();");
+                }
             }
         })
         .run(tauri::generate_context!())
