@@ -1633,6 +1633,21 @@ async fn api_trade2_items(State(state): State<Arc<ServerState>>) -> Response {
     build_response(r.status, r.bytes, &r.content_type, &[])
 }
 
+async fn api_asc_icon(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let slug = q.get("slug").map(|s| s.as_str()).unwrap_or("");
+    if slug.is_empty() || slug.len() > 40 || !slug.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+        return json_response(400, json!({ "error": "Invalid slug" }));
+    }
+    let url = format!("https://assets.poe.ninja/poe2/classes/{}.webp", slug);
+    match fetch_binary_url(&state.client, &url, 10).await {
+        Some(bytes) => build_response(200, bytes, "image/webp", &[]),
+        None => json_response(404, json!({ "error": "Icon not found" })),
+    }
+}
+
 async fn api_item_icon(
     State(state): State<Arc<ServerState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -1753,7 +1768,7 @@ async fn guard_local_api(
         .and_then(|v| v.to_str().ok())
         .map(|t| t == state.api_token)
         .unwrap_or(false);
-    if !token_ok && req.uri().path() != "/api/item-icon" {
+    if !token_ok && req.uri().path() != "/api/item-icon" && req.uri().path() != "/api/asc-icon" {
         return json_response(401, json!({ "ok": false, "error": "Missing or invalid X-WCT-Token" }));
     }
 
@@ -1834,6 +1849,7 @@ pub fn start_embedded_server(cache_dir: PathBuf, data_dir: PathBuf) -> (u16, Arc
             .route("/api/trade2/stats", get(api_trade2_stats))
             .route("/api/trade2/items", get(api_trade2_items))
             .route("/api/item-icon", get(api_item_icon))
+            .route("/api/asc-icon", get(api_asc_icon))
             .route("/api/trade2/search", post(api_trade2_search))
             .route("/api/trade2/fetch", get(api_trade2_fetch))
             .layer(middleware::from_fn_with_state(
