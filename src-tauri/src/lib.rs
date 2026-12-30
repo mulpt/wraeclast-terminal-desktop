@@ -148,14 +148,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Open the in-app Quit / Minimize confirmation modal when clicking window close
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if let Some(wv) = window.app_handle().get_webview_window("main") {
-                    let _ = wv.eval("window.__wtOpenQuitModal && window.__wtOpenQuitModal();");
-                }
-            }
-        })
+    if let WindowEvent::CloseRequested { api, .. } = event {
+        api.prevent_close();
+        if let Some(wv) = window.app_handle().get_webview_window("main") {
+            let _ = wv.eval("if (typeof window.__wtOpenQuitModal === 'function') { window.__wtOpenQuitModal(); } else { var m = document.getElementById('quitModal'); if (m) m.classList.remove('hidden'); }");
+        }
+    }
+})
         .run(tauri::generate_context!())
         .expect("error while running Wraeclast Terminal");
 }
