@@ -3390,6 +3390,12 @@ html:not(.wct-mobile) .app-main { padding-bottom: 112px; }
 
  window._wtIcoErr = function (img) {
  if (!img) return;
+ var nm = img.getAttribute('data-name');
+ if (nm && !img.getAttribute('data-retried') && location.protocol !== 'file:') {
+ img.setAttribute('data-retried', '1');
+ img.src = '/api/item-icon?name=' + encodeURIComponent(nm);
+ return;
+ }
  img.style.display = 'none';
  if (img.nextElementSibling) img.nextElementSibling.style.display = 'inline-grid';
  };
@@ -3405,7 +3411,7 @@ html:not(.wct-mobile) .app-main { padding-bottom: 112px; }
  var fbSpan = '<span class="cur-ico-fb' + sz + '" style="background:' + bg + ';display:none;">' + esc(lbl) + '</span>';
  var imgPart = !url
  ? '<span class="cur-ico-fb' + sz + ex + '" style="background:' + bg + ';">' + esc(lbl) + '</span>'
- : '<img class="cur-ico' + sz + ex + '" src="' + esc(url) + '" alt="" loading="lazy" onerror="window._wtIcoErr(this)" />' + fbSpan;
+ : '<img class="cur-ico' + sz + ex + '" src="' + esc(url) + '" data-name="' + esc(meta.baseName || meta.lookupName || SHORT_TO_ITEM_NAME[String(slugOrTicker || '').toUpperCase()] || itemName || '') + '" alt="" loading="lazy" onerror="window._wtIcoErr(this)" />' + fbSpan;
  return '<span class="cur-ico-wrap">' + imgPart + gradeHtml + '</span>';
  }
 
