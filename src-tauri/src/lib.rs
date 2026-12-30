@@ -7,10 +7,10 @@ use std::sync::{
 use tauri::{
     menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
-fn show_and_focus(app: &tauri::AppHandle) {
+fn show_and_focus(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -18,8 +18,21 @@ fn show_and_focus(app: &tauri::AppHandle) {
     }
 }
 
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn minimize_app(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![quit_app, minimize_app])
         .setup(|app| {
             let cache_dir = app
                 .path()
@@ -148,10 +161,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Minimize to system tray on close so live caches stay warm
+            // Open the in-app Quit / Minimize confirmation modal when clicking window close
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if let Some(wv) = window.app_handle().get_webview_window("main") {
+                    let _ = wv.eval("window.__wtOpenQuitModal && window.__wtOpenQuitModal();");
+                }
             }
         })
         .run(tauri::generate_context!())

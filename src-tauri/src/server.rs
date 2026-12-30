@@ -1,7 +1,14 @@
+fn generate_api_token() -> String {
+    let mut buf = [0u8; 24];
+    getrandom::getrandom(&mut buf).expect("failed to generate random API token");
+    buf.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::Response,
     routing::{get, post},
     Router,
@@ -145,6 +152,7 @@ pub struct ServerState {
     icon_cache_dir: PathBuf,
     ota_dir: PathBuf,
     port: u16,
+    api_token: String,
     started_at: String,
     mem_cache: RwLock<HashMap<String, CacheEntry>>,
     diagnostics: RwLock<BTreeMap<String, DiagRecord>>,
@@ -258,30 +266,60 @@ fn read_ota_meta_sync(ota_dir: &Path) -> Option<OtaMeta> {
 fn load_ota_config_sync(ota_dir: &Path) -> OtaConfig {
     let cfg_fp = ota_dir.join("config.json");
     if let Ok(raw) = std::fs::read_to_string(&cfg_fp) {
-        if let Ok(cfg) = serde_json::from_str::<OtaConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<OtaConfig>(&raw) {
+            cfg.manifest_url = DEFAULT_OTA_MANIFEST_URL.to_string();
             return cfg;
         }
     }
     OtaConfig::default()
 }
 
-fn inject_ota_overlay(raw_html: &[u8]) -> Vec<u8> {
+fn inject_ota_overlay(raw_html: &[u8], token: &str) -> Vec<u8> {
     let html = String::from_utf8_lossy(raw_html);
+    let token_script = format!(
+        r#"<script id="wt-api-token">
+window.__WCT_API_TOKEN__ = "{}";
+(function(){{
+  var origFetch = window.fetch;
+  window.fetch = function(input, init) {{
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    if (window.__WCT_API_TOKEN__ && (url.indexOf("/api/") === 0 || url.indexOf(location.origin + "/api/") === 0)) {{
+      init = Object.assign({{}}, init);
+      var h = new Headers(init.headers || {{}});
+      h.set("X-WCT-Token", window.__WCT_API_TOKEN__);
+      init.headers = h;
+    }}
+    return origFetch.call(this, input, init);
+  }};
+}})();
+</script>"#,
+        token
+    );
+
     let lower = html.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind("</body>") {
-        let mut out = String::with_capacity(html.len() + OTA_OVERLAY_SNIPPET.len() + 16);
-        out.push_str(&html[..pos]);
+    let with_token = if let Some(head_pos) = lower.find("</head>") {
+        let mut s = String::with_capacity(html.len() + token_script.len() + 4);
+        s.push_str(&html[..head_pos]);
+        s.push('\n');
+        s.push_str(&token_script);
+        s.push('\n');
+        s.push_str(&html[head_pos..]);
+        s
+    } else {
+        format!("{}\n{}", token_script, html)
+    };
+
+    let lower2 = with_token.to_ascii_lowercase();
+    if let Some(pos) = lower2.rfind("</body>") {
+        let mut out = String::with_capacity(with_token.len() + OTA_OVERLAY_SNIPPET.len() + 16);
+        out.push_str(&with_token[..pos]);
         out.push('\n');
         out.push_str(OTA_OVERLAY_SNIPPET);
         out.push('\n');
-        out.push_str(&html[pos..]);
+        out.push_str(&with_token[pos..]);
         out.into_bytes()
     } else {
-        let mut out = String::with_capacity(html.len() + OTA_OVERLAY_SNIPPET.len() + 16);
-        out.push_str(&html);
-        out.push('\n');
-        out.push_str(OTA_OVERLAY_SNIPPET);
-        out.into_bytes()
+        format!("{}\n{}", with_token, OTA_OVERLAY_SNIPPET).into_bytes()
     }
 }
 
@@ -936,16 +974,9 @@ async fn api_ota_config(State(state): State<Arc<ServerState>>, body: String) -> 
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    if let Some(u) = parsed.manifest_url {
-        let trimmed = u.trim().to_string();
-        if !trimmed.is_empty() && !trimmed.starts_with("https://") {
-            return json_response(
-                400,
-                json!({ "ok": false, "error": "Manifest URL must start with https://" }),
-            );
-        }
-        next.manifest_url = trimmed;
-    }
+    // Manifest URL is hardcoded and cannot be overridden via /api/ota/config
+    let _ = parsed.manifest_url;
+    next.manifest_url = DEFAULT_OTA_MANIFEST_URL.to_string();
     if let Some(tok) = parsed.auth_token {
         next.auth_token = tok.trim().to_string();
     }
@@ -1224,7 +1255,7 @@ async fn serve_html(State(state): State<Arc<ServerState>>) -> Response {
         EMBEDDED_HTML.to_vec()
     };
 
-    let injected = inject_ota_overlay(&raw_bytes);
+    let injected = inject_ota_overlay(&raw_bytes, &state.api_token);
     build_response(200, injected, "text/html; charset=utf-8", &[])
 }
 
@@ -1335,7 +1366,7 @@ async fn api_open_url(body: String) -> Response {
         .unwrap_or_default();
 
     let allowed = Regex::new(
-        r"^https://(www\.)?(pathofexile\.com/trade2|poe\.ninja/poe2|poe2scout\.com)/",
+        r"^https://(www\.)?(pathofexile\.com/(trade2|forum|shop)|poe\.ninja/poe2|poe2scout\.com|mobalytics\.gg/poe-2)/",
     )
     .map(|re| re.is_match(&u))
     .unwrap_or(false);
@@ -1693,6 +1724,42 @@ async fn api_trade2_fetch(
     )
 }
 
+async fn guard_local_api(
+    State(state): State<Arc<ServerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let expected_host = format!("127.0.0.1:{}", state.port);
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| h == expected_host)
+        .unwrap_or(false);
+    if !host_ok {
+        return json_response(403, json!({ "ok": false, "error": "Invalid Host header" }));
+    }
+
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let expected_origin = format!("http://127.0.0.1:{}", state.port);
+        if origin != expected_origin {
+            return json_response(403, json!({ "ok": false, "error": "Foreign Origin rejected" }));
+        }
+    }
+
+    let token_ok = req
+        .headers()
+        .get("x-wct-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|t| t == state.api_token)
+        .unwrap_or(false);
+    if !token_ok && req.uri().path() != "/api/item-icon" {
+        return json_response(401, json!({ "ok": false, "error": "Missing or invalid X-WCT-Token" }));
+    }
+
+    next.run(req).await
+}
+
 pub fn start_embedded_server(cache_dir: PathBuf, data_dir: PathBuf) -> (u16, Arc<ServerState>) {
     let mut bound: Option<(u16, StdTcpListener)> = None;
     for port in 47821..=47830u16 {
@@ -1729,6 +1796,7 @@ pub fn start_embedded_server(cache_dir: PathBuf, data_dir: PathBuf) -> (u16, Arc
         icon_cache_dir,
         ota_dir,
         port,
+        api_token: generate_api_token(),
         started_at: utc_now_iso(),
         mem_cache: RwLock::new(HashMap::new()),
         diagnostics: RwLock::new(BTreeMap::new()),
@@ -1741,10 +1809,7 @@ pub fn start_embedded_server(cache_dir: PathBuf, data_dir: PathBuf) -> (u16, Arc
 
     let router_state = state.clone();
     tauri::async_runtime::spawn(async move {
-        let app = Router::new()
-            .route("/", get(serve_html))
-            .route("/wraeclast-terminal.html", get(serve_html))
-            .route("/favicon.ico", get(serve_favicon))
+        let api_routes = Router::new()
             .route("/api/health", get(api_health))
             .route("/api/diagnostics", get(api_diagnostics))
             .route("/api/clear-cache", post(api_clear_cache))
@@ -1771,6 +1836,16 @@ pub fn start_embedded_server(cache_dir: PathBuf, data_dir: PathBuf) -> (u16, Arc
             .route("/api/item-icon", get(api_item_icon))
             .route("/api/trade2/search", post(api_trade2_search))
             .route("/api/trade2/fetch", get(api_trade2_fetch))
+            .layer(middleware::from_fn_with_state(
+                router_state.clone(),
+                guard_local_api,
+            ));
+
+        let app = Router::new()
+            .route("/", get(serve_html))
+            .route("/wraeclast-terminal.html", get(serve_html))
+            .route("/favicon.ico", get(serve_favicon))
+            .merge(api_routes)
             .with_state(router_state);
 
         let listener = tokio::net::TcpListener::from_std(std_listener)
